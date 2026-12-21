@@ -1,7 +1,9 @@
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use self_update::update::ReleaseUpdate;
 
@@ -67,7 +69,7 @@ fn set_status(status: Status) {
 }
 
 fn serve() -> Result<(), Box<dyn Error>> {
-    let listener = TcpListener::bind(("127.0.0.1", PORT))?;
+    let listener = bind_with_retry()?;
     println!("Serving on http://127.0.0.1:{PORT}");
 
     for stream in listener.incoming() {
@@ -82,6 +84,22 @@ fn serve() -> Result<(), Box<dyn Error>> {
     }
 
     Ok(())
+}
+
+/// After a restart the previous process may still hold the port for a moment,
+/// so retry briefly on "address in use".
+fn bind_with_retry() -> io::Result<TcpListener> {
+    const ATTEMPTS: u32 = 50;
+    for attempt in 1..=ATTEMPTS {
+        match TcpListener::bind(("127.0.0.1", PORT)) {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < ATTEMPTS => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the loop returns on the last attempt")
 }
 
 struct Response {
@@ -110,6 +128,7 @@ fn handle(mut stream: TcpStream) -> io::Result<()> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
+    let mut restart_after_response = false;
 
     let response = match (method, path) {
         ("GET", "/") => Response::html(page()),
@@ -125,18 +144,48 @@ fn handle(mut stream: TcpStream) -> io::Result<()> {
         ("POST", "/update") => {
             // Only install when the page offered an update.
             if let Status::Available(version) = get_status() {
-                let status = match install_update() {
-                    Ok(()) => Status::Updated(version),
-                    Err(e) => Status::Failed(format!("Update failed: {e}")),
-                };
-                set_status(status);
+                match install_update() {
+                    Ok(()) => {
+                        set_status(Status::Updated(version));
+                        restart_after_response = true;
+                    }
+                    Err(e) => set_status(Status::Failed(format!("Update failed: {e}"))),
+                }
             }
             Response::redirect_home()
         }
         _ => Response::not_found(),
     };
 
-    write_response(&mut stream, response)
+    write_response(&mut stream, response)?;
+    if restart_after_response {
+        restart_self();
+    }
+    Ok(())
+}
+
+/// Replaces this process with the (updated) executable, passing the same arguments.
+/// The listening socket is close-on-exec, so the new process can bind the port again.
+fn restart_self() {
+    // Run on another thread so the server keeps answering while we wait.
+    std::thread::spawn(|| {
+        // Let the browser receive the redirect and load the page before we go away.
+        std::thread::sleep(Duration::from_secs(1));
+        println!("Restarting to run the new version...");
+
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => {
+                eprintln!("Restart failed: could not find executable: {e}");
+                return;
+            }
+        };
+        // exec() only returns if it fails.
+        let err = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        eprintln!("Restart failed: {err}");
+    });
 }
 
 fn write_response(stream: &mut TcpStream, response: Response) -> io::Result<()> {
@@ -166,7 +215,7 @@ fn page() -> String {
             ),
         ),
         Status::Updated(v) => (
-            format!("<p>Updated to version {}. Restart the program to run it.</p>", escape(&v)),
+            format!("<p>Updated to version {}. Restarting...</p>", escape(&v)),
             String::new(),
         ),
     };
