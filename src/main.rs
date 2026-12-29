@@ -20,7 +20,7 @@ const PORT: u16 = 8080;
 enum Status {
     NotChecked,
     UpToDate,
-    Available(String),
+    Available { version: String, notes: Option<String> },
     Updated(String),
     Failed(String),
 }
@@ -45,14 +45,23 @@ fn release_updater() -> Result<Box<dyn ReleaseUpdate>, Box<dyn Error>> {
     Ok(Box::new(updater))
 }
 
-/// Returns the newer version if the latest release is newer than this build.
-fn check_for_update() -> Result<Option<String>, Box<dyn Error>> {
+/// A newer release: its version and, if the release has any, its notes.
+type AvailableUpdate = (String, Option<String>);
+
+/// Returns the newer version and its release notes if the latest release is newer than this build.
+fn check_for_update() -> Result<Option<AvailableUpdate>, Box<dyn Error>> {
     let releases = release_updater()?.get_latest_release()?;
     if !releases.is_update_available()? {
         return Ok(None);
     }
-    let latest = releases.latest().ok_or("no releases found")?.version();
-    Ok(Some(latest.trim_start_matches('v').to_string()))
+    let latest = releases.latest().ok_or("no releases found")?;
+    let version = latest.version().trim_start_matches('v').to_string();
+    let notes = latest
+        .body()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string);
+    Ok(Some((version, notes)))
 }
 
 fn install_update() -> Result<(), Box<dyn Error>> {
@@ -134,7 +143,7 @@ fn handle(mut stream: TcpStream) -> io::Result<()> {
         ("GET", "/") => Response::html(page()),
         ("POST", "/check") => {
             let status = match check_for_update() {
-                Ok(Some(version)) => Status::Available(version),
+                Ok(Some((version, notes))) => Status::Available { version, notes },
                 Ok(None) => Status::UpToDate,
                 Err(e) => Status::Failed(format!("Could not check for updates: {e}")),
             };
@@ -143,7 +152,7 @@ fn handle(mut stream: TcpStream) -> io::Result<()> {
         }
         ("POST", "/update") => {
             // Only install when the page offered an update.
-            if let Status::Available(version) = get_status() {
+            if let Status::Available { version, .. } = get_status() {
                 match install_update() {
                     Ok(()) => {
                         set_status(Status::Updated(version));
@@ -207,13 +216,22 @@ fn page() -> String {
         Status::NotChecked => (String::new(), check_button()),
         Status::UpToDate => ("<p>You are running the latest version.</p>".to_string(), check_button()),
         Status::Failed(e) => (format!("<p class=\"error\">{}</p>", escape(&e)), check_button()),
-        Status::Available(v) => (
-            format!("<p>Version {} is available.</p>", escape(&v)),
-            format!(
-                "<form method=\"post\" action=\"/update\"><button>Update to {}</button></form>",
-                escape(&v)
-            ),
-        ),
+        Status::Available { version, notes } => {
+            let notes_html = match notes {
+                Some(n) => format!(
+                    "<h2>Release notes</h2>\n<pre class=\"notes\">{}</pre>",
+                    escape(&n)
+                ),
+                None => String::new(),
+            };
+            (
+                format!("<p>Version {} is available.</p>\n{notes_html}", escape(&version)),
+                format!(
+                    "<form method=\"post\" action=\"/update\"><button>Update to {}</button></form>",
+                    escape(&version)
+                ),
+            )
+        }
         Status::Updated(v) => (
             format!("<p>Updated to version {}. Restarting...</p>", escape(&v)),
             String::new(),
